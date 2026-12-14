@@ -34,7 +34,7 @@ npx skills add behavio1/clay-ui
 
 1. **You describe it.** Tell your agent what you need.
 2. **Clay UI searches.** It looks through the [40 libraries below](#libraries) in a local index on your machine.
-3. **You pick a variant.** Your agent shows the best matches with preview links.
+3. **You pick a variant.** If the first five results fall short, your agent checks positions 6–10 and verifies behavior in source before recommending a match.
 4. **Your agent shapes it.** The source lands in a local folder as an example. Your agent rewrites it to fit your stack, tokens and style.
 
 Clay UI never installs a component or a dependency into your project.
@@ -166,7 +166,7 @@ An optional prebuilt catalog can be selected with `CLAYUI_CDN_BASE_URL`. It requ
 
 ## Cache and troubleshooting
 
-Component downloads are fresh for 7 days. On upstream failure, a cached copy up to 30 days old can be used; `cacheWarning` and `cacheAgeDays` in JSON (stderr in plain mode) identify this fallback. Inspect the copy and retry when upstream recovers. Older copies are deleted and never served. Query embeddings expire after 30 days and are limited to 2000 entries; search results are never cached. Retention pruning runs automatically. Cache checksums detect damage; cache write failures leave the command usable.
+Component downloads are fresh for 7 days. On upstream failure, a cached copy up to 30 days old can be used; `cacheWarning` and `cacheAgeDays` in JSON (stderr in plain mode) identify this fallback. Inspect the copy and retry when upstream recovers. Older copies are deleted and never served. Query embeddings expire after 30 days and are limited to 2000 entries. Ranked results are recomputed on every search. Without a 21st.dev key, Clay UI may reuse public tag pages in `tags-v1` for the remaining provider lifetime (up to one hour). New matches can take that long to appear, even after `sync`. Errors and keyed responses are never saved there. Retention pruning runs automatically. Cache checksums detect damage; cache write failures leave the command usable.
 
 - Missing platform package: reinstall without `--omit=optional` / `--no-optional`, or install the package named in the error at the same version as `clayui`.
 - GitHub rate limit or block: use a `GITHUB_TOKEN` in the process environment and retry. Read warnings for incomplete coverage or a retained component.

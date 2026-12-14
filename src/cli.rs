@@ -249,10 +249,7 @@ fn valid_candidate(item: &Value) -> bool {
 
 /// A damaged source entry is dropped so that healthy sources keep working.
 fn read_index() -> Option<Object> {
-    let mut index: Object = serde_json::from_slice::<Value>(&std::fs::read(index_path()).ok()?)
-        .ok()?
-        .as_object()?
-        .clone();
+    let mut index: Object = serde_json::from_slice(&std::fs::read(index_path()).ok()?).ok()?;
     let sources = index.get_mut("sources")?.as_object_mut()?;
     sources.retain(|_, entry| entry.get("items").is_some_and(Value::is_array));
     for entry in sources.values_mut() {
@@ -685,7 +682,7 @@ fn cmd_search(args: &Args) -> CliResult {
     let chosen = args.non_empty("source");
     let sources = select_sources(chosen)?;
     let json_mode = args.flag("json");
-    let index = match read_index() {
+    let mut index = match read_index() {
         Some(index) => index,
         None => sync(
             &SOURCES.iter().collect::<Vec<_>>(),
@@ -693,7 +690,10 @@ fn cmd_search(args: &Args) -> CliResult {
             true,
         )?,
     };
-    let entries = index_sources(&index);
+    let entries = index
+        .get_mut("sources")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| other("Missing index sources"))?;
     let mut warnings: Vec<String> = Vec::new();
     let mut skipped: Vec<Value> = Vec::new();
     let mut pool: Vec<Object> = Vec::new();
@@ -701,16 +701,17 @@ fn cmd_search(args: &Args) -> CliResult {
         .iter()
         .filter(|source| !source.live && (chosen.is_some() || source.in_default_search()))
     {
-        let entry = entries.get(source.id);
-        let items = entry
-            .and_then(|entry| entry.get("items")?.as_array().cloned())
+        let items = entries
+            .get_mut(source.id)
+            .and_then(|entry| entry.get_mut("items")?.as_array_mut())
+            .map(std::mem::take)
             .unwrap_or_default();
         let has_items = !items.is_empty();
-        pool.extend(
-            items
-                .into_iter()
-                .filter_map(|item| item.as_object().cloned()),
-        );
+        pool.extend(items.into_iter().filter_map(|item| match item {
+            Value::Object(object) => Some(object),
+            _ => None,
+        }));
+        let entry = entries.get(source.id);
         let error = entry
             .and_then(|entry| entry.get("error"))
             .filter(|error| truthy(Some(error)));
@@ -736,7 +737,7 @@ fn cmd_search(args: &Args) -> CliResult {
         .find(|source| source.live)
         .filter(|_| !groups.is_empty())
     {
-        match live.search_live(&groups) {
+        match live.search_live(&groups, &cache_dir()) {
             Ok((items, live_warnings)) => {
                 pool.extend(items);
                 warnings.extend(live_warnings);

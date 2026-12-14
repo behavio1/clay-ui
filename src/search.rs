@@ -3,7 +3,7 @@
 use crate::js::{self, Object};
 use serde_json::Value;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::UnicodeNormalization;
 
@@ -38,25 +38,27 @@ const STOPWORDS: &[&str] = &[
 ];
 
 pub fn normalize(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     text.to_lowercase()
         .nfd()
         .filter(|c| !is_combining_mark(*c))
         .collect()
 }
 
-fn tokenize(text: &str) -> Vec<String> {
-    normalize(text)
-        .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()))
+fn tokens(normalized: &str) -> impl Iterator<Item = &str> {
+    normalized
+        .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|token| !token.is_empty())
-        .map(str::to_string)
-        .collect()
 }
 
-fn singular(token: &str) -> String {
-    if token.chars().count() > 3 && token.ends_with('s') {
-        token[..token.len() - 1].to_string()
+// Tokens contain only ASCII letters and digits.
+fn singular(token: &str) -> &str {
+    if token.len() > 3 {
+        token.strip_suffix('s').unwrap_or(token)
     } else {
-        token.to_string()
+        token
     }
 }
 
@@ -68,18 +70,20 @@ pub struct Group {
 
 /// One group per query word; a candidate matches the word through any term in its group.
 pub fn expand_query(query: &str) -> Vec<Group> {
-    tokenize(query)
-        .into_iter()
-        .filter(|token| !STOPWORDS.contains(&token.as_str()))
+    tokens(&normalize(query))
+        .filter(|token| !STOPWORDS.contains(token))
         .map(|token| {
-            let base = singular(&token);
+            let base = singular(token);
             let synonyms = SYNONYMS
                 .iter()
                 .find(|(word, _)| *word == base)
                 .map_or(Vec::new(), |(_, list)| {
                     list.iter().map(|s| s.to_string()).collect()
                 });
-            Group { token, synonyms }
+            Group {
+                token: token.to_owned(),
+                synonyms,
+            }
         })
         .collect()
 }
@@ -163,18 +167,6 @@ fn field_text(candidate: &Object, field: &str) -> String {
     }
 }
 
-fn weighted_terms(candidate: &Object) -> (HashMap<String, f64>, f64) {
-    let mut counts = HashMap::new();
-    let mut length = 0.0;
-    for (field, weight) in FIELD_WEIGHTS {
-        for token in tokenize(&field_text(candidate, field)) {
-            *counts.entry(singular(&token)).or_insert(0.0) += weight;
-            length += weight;
-        }
-    }
-    (counts, length)
-}
-
 /// Offline fallback: BM25 over name, title, keywords and description.
 /// Reference policy retained for fixed-catalog experiments and Node parity.
 pub fn rank(candidates: &[Object], query: &str, limits: Limits) -> Vec<Object> {
@@ -201,54 +193,63 @@ fn rank_with_confidence(
     limits: Limits,
     min_idf_ratio: f64,
 ) -> Vec<Object> {
-    let mut seen = HashSet::new();
-    let mut terms = Vec::new();
+    let mut terms = HashMap::new();
     for group in expand_query(query) {
         for term in std::iter::once(group.token).chain(group.synonyms) {
-            let term = singular(&term);
-            if seen.insert(term.clone()) {
-                terms.push(term);
-            }
+            let next = terms.len();
+            terms.entry(singular(&term).to_owned()).or_insert(next);
         }
     }
     if terms.is_empty() || candidates.is_empty() {
         return Vec::new();
     }
-    let documents: Vec<_> = candidates
-        .iter()
-        .map(|candidate| (candidate, weighted_terms(candidate)))
-        .collect();
-    let total = documents.len() as f64;
-    let mut average = documents
-        .iter()
-        .map(|(_, (_, length))| *length)
-        .sum::<f64>()
-        / total;
-    if average == 0.0 || average.is_nan() {
+
+    // Only keep postings for query terms. Every token still counts towards
+    // document length. Row numbers distinguish duplicate component IDs.
+    let mut postings: Vec<Vec<(usize, f64)>> = vec![Vec::new(); terms.len()];
+    let mut lengths = vec![0.0; candidates.len()];
+    for (row, candidate) in candidates.iter().enumerate() {
+        for (field, weight) in FIELD_WEIGHTS {
+            let mut text = field_text(candidate, field);
+            if text.is_ascii() {
+                text.make_ascii_lowercase()
+            } else {
+                text = normalize(&text)
+            }
+            for token in tokens(&text) {
+                lengths[row] += weight;
+                if let Some(&term) = terms.get(singular(token)) {
+                    let hits = &mut postings[term];
+                    match hits.last_mut() {
+                        Some((last, count)) if *last == row => *count += weight,
+                        _ => hits.push((row, weight)),
+                    }
+                }
+            }
+        }
+    }
+    let total = candidates.len() as f64;
+    let mut average = lengths.iter().sum::<f64>() / total;
+    if average == 0.0 {
         average = 1.0;
     }
-    let idf: Vec<f64> = terms
+    let mut scores = vec![0.0; candidates.len()];
+    let mut idf_sum = 0.0;
+    // Query order matters for floating-point sums, even at the confidence floor.
+    for hits in postings {
+        let found = hits.len() as f64;
+        let weight = js::log(1.0 + (total - found + 0.5) / (found + 0.5));
+        idf_sum += weight;
+        for (row, frequency) in hits {
+            scores[row] += weight * (frequency * (K1 + 1.0))
+                / (frequency + K1 * (1.0 - B + B * (lengths[row] / average)));
+        }
+    }
+    let minimum = min_idf_ratio * idf_sum;
+    let mut ordered: Vec<Scored> = candidates
         .iter()
-        .map(|term| {
-            let found = documents
-                .iter()
-                .filter(|(_, (counts, _))| counts.contains_key(term))
-                .count() as f64;
-            js::log(1.0 + (total - found + 0.5) / (found + 0.5))
-        })
-        .collect();
-    let minimum = min_idf_ratio * idf.iter().sum::<f64>();
-    let mut ordered: Vec<Scored> = documents
-        .iter()
-        .map(|(candidate, (counts, length))| {
-            let mut score = 0.0;
-            for (term, weight) in terms.iter().zip(&idf) {
-                let frequency = counts.get(term).copied().unwrap_or(0.0);
-                score += weight * (frequency * (K1 + 1.0))
-                    / (frequency + K1 * (1.0 - B + B * (length / average)));
-            }
-            Scored { candidate, score }
-        })
+        .zip(scores)
+        .map(|(candidate, score)| Scored { candidate, score })
         // Compare before display rounding: a very common exact match can round to 0.
         .filter(|scored| scored.score > 0.0 && scored.score >= minimum)
         .collect();
@@ -340,6 +341,17 @@ mod tests {
                     .clone()
             })
             .collect()
+    }
+
+    #[test]
+    fn duplicate_ids_keep_individual_lengths_and_accented_matches() {
+        let mut rows = catalog(2, "Cafés");
+        rows[1].insert("id".into(), json!("test/0"));
+        rows[0].insert("description".into(), json!("unrelated words affect length"));
+        let hits = rank(&rows, "cafe cafes", Limits::default());
+        assert_eq!(hits.len(), 2);
+        assert!(!hits[0].contains_key("description"));
+        assert!(hits[1].contains_key("description"));
     }
 
     #[test]

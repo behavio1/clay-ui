@@ -1399,7 +1399,11 @@ fn objects(map: Object) -> Vec<Object> {
         .collect()
 }
 
-fn search_21st_by_tags(source: &Source, groups: &[Group]) -> Res<(Vec<Object>, Vec<String>)> {
+fn search_21st_by_tags(
+    source: &Source,
+    groups: &[Group],
+    root: &std::path::Path,
+) -> Res<(Vec<Object>, Vec<String>)> {
     let mut tags: Vec<String> = Vec::new();
     for term in groups
         .iter()
@@ -1410,17 +1414,36 @@ fn search_21st_by_tags(source: &Source, groups: &[Group]) -> Res<(Vec<Object>, V
         }
     }
     tags.truncate(5);
-    let pages = map_limit(&tags, tags.len().max(1), |tag| {
-        let reply = request(
-            &format!("https://21st.dev/community/components/s/{}.md", enc(tag)),
-            &Vec::new(),
-        )?;
-        if reply.ok() {
-            Ok(Some(reply.text()?))
+    let urls: Vec<_> = tags
+        .iter()
+        .map(|tag| format!("https://21st.dev/community/components/s/{}.md", enc(tag)))
+        .collect();
+    let keys: Vec<_> = urls
+        .iter()
+        .map(|url| crate::cache::hash(crate::net::transport_url(url).as_bytes()))
+        .collect();
+    let mut pages = crate::cache::tag_pages(root, &keys);
+    let missing: Vec<_> = (0..pages.len()).filter(|&i| pages[i].is_none()).collect();
+    let fetched = map_limit(&missing, missing.len(), |&i| {
+        let start = std::time::Instant::now();
+        let reply = request(&urls[i], &Vec::new())?;
+        let expiry = reply.tag_expiry(start.elapsed());
+        let text = if reply.ok() {
+            Some(reply.text()?)
         } else {
-            Ok(None)
-        }
+            None
+        };
+        Ok((i, text, expiry))
     })?;
+    crate::cache::save_tag_pages(
+        root,
+        fetched.iter().filter_map(|(i, text, expiry)| {
+            Some((keys[*i].as_str(), text.as_deref()?, (*expiry)?))
+        }),
+    );
+    for (i, text, _) in fetched {
+        pages[i] = text;
+    }
     let found = pages.iter().flatten().count();
     let mut results = Object::new();
     for (tag, page) in tags.iter().zip(&pages) {
@@ -1562,10 +1585,14 @@ impl Source {
         !matches!(self.kind, Kind::Kubai(_))
     }
 
-    pub fn search_live(&self, groups: &[Group]) -> Res<(Vec<Object>, Vec<String>)> {
+    pub fn search_live(
+        &self,
+        groups: &[Group],
+        root: &std::path::Path,
+    ) -> Res<(Vec<Object>, Vec<String>)> {
         match key_21st() {
             Some(key) => search_21st_with_key(self, groups, &key, 25),
-            None => search_21st_by_tags(self, groups),
+            None => search_21st_by_tags(self, groups, root),
         }
     }
 

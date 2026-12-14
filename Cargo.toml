@@ -1,6 +1,6 @@
 [package]
 name = "clayui"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.83"
 description = "Find proven UI components across the standard UI libraries, compare variants and download their code as examples."
@@ -17,6 +17,8 @@ name = "clayui"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22.1"
+httpdate = "1.0.3"
 # Blocking HTTP over rustls: no OpenSSL or other native TLS on any platform.
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 # preserve_order keeps JSON key order like JS objects; float_roundtrip parses numbers exactly like JSON.parse.

@@ -149,6 +149,14 @@ impl Reply {
         (200..300).contains(&self.status)
     }
 
+    // Only the explicit public policy used by 21st tag pages is reusable.
+    pub(crate) fn tag_expiry(&self, elapsed: Duration) -> Option<u64> {
+        if self.status != 200 || self.requested_url != self.final_url {
+            return None;
+        }
+        public_expiry(&self.response, std::time::SystemTime::now(), elapsed)
+    }
+
     pub fn text(self) -> Res<String> {
         let mut bytes = Vec::new();
         let host = self.host;
@@ -173,6 +181,62 @@ impl Reply {
         let text = String::from_utf8_lossy(&bytes);
         Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
     }
+}
+
+fn public_expiry(
+    response: &ureq::Response,
+    now: std::time::SystemTime,
+    elapsed: Duration,
+) -> Option<u64> {
+    let single = |name: &str| match response.all(name).as_slice() {
+        [value] => Some(*value),
+        _ => None,
+    };
+    if response.header("Set-Cookie").is_some()
+        || response
+            .all("Vary")
+            .iter()
+            .flat_map(|v| v.split(','))
+            .any(|v| !v.trim().eq_ignore_ascii_case("Accept"))
+    {
+        return None;
+    }
+    let mut public = false;
+    let mut lifetime = None;
+    for part in single("Cache-Control")?.split(',') {
+        let part = part.trim().to_ascii_lowercase();
+        if part == "public" && !public {
+            public = true
+        } else if lifetime.is_none() {
+            lifetime = Some(
+                part.strip_prefix("max-age=")?
+                    .parse::<u64>()
+                    .ok()?
+                    .min(3600),
+            );
+        } else {
+            return None;
+        }
+    }
+    if !public {
+        return None;
+    }
+    let date = httpdate::parse_http_date(single("Date")?).ok()?;
+    let age = match response.all("Age").as_slice() {
+        [] => 0,
+        [n] => n.parse().ok()?,
+        _ => return None,
+    };
+    // RFC 9111 §4.2.3. Round the absolute deadline down, never extend freshness.
+    let corrected = Duration::from_secs(age).checked_add(elapsed)?;
+    let current = now.duration_since(date).unwrap_or_default().max(corrected);
+    let remaining = Duration::from_secs(lifetime?).checked_sub(current)?;
+    Some(
+        now.duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .checked_add(remaining)?
+            .as_secs(),
+    )
 }
 
 pub type Headers = Vec<(&'static str, String)>;
@@ -357,6 +421,56 @@ pub fn join<A: Send, B: Send>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn public_page_deadlines() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let now = UNIX_EPOCH + Duration::from_secs(10000);
+        let date = httpdate::fmt_http_date(now);
+        let expires = |headers: &str| {
+            let response = format!("HTTP/1.1 200 OK\r\n{headers}\r\n\r\n")
+                .parse()
+                .unwrap();
+            super::public_expiry(&response, now, Duration::from_secs(1))
+        };
+        let base = format!("Date: {date}\r\nCache-Control: public, max-age=7200");
+        assert_eq!(expires(&base), Some(13599));
+        assert_eq!(
+            expires(&format!("{base}\r\nAge: 50\r\nVary: Accept")),
+            Some(13549)
+        );
+        let old = httpdate::fmt_http_date(now - Duration::from_secs(5));
+        assert_eq!(
+            expires(&format!("Date: {old}\r\nCache-Control: max-age=10, public")),
+            Some(10005)
+        );
+        for h in [
+            "Age: bad",
+            "Age: 3600",
+            "Age: 1\r\nAge: 0",
+            "Date: bad",
+            "Vary: *",
+            "Vary: Cookie",
+            "Set-Cookie: x",
+            "Cache-Control: private",
+        ] {
+            assert_eq!(expires(&format!("{base}\r\n{h}")), None, "{h}");
+        }
+        for policy in [
+            "private",
+            "max-age=90",
+            "public, max-age=0",
+            "public, max-age=10, no-store",
+            "public, max-age=10, no-cache",
+            "public, max-age=10, max-age=20",
+        ] {
+            assert_eq!(
+                expires(&format!("Date: {date}\r\nCache-Control: {policy}")),
+                None
+            );
+        }
+        assert_eq!(expires("Cache-Control: public, max-age=300"), None);
+    }
+
     #[test]
     fn mock_authority_cannot_escape_loopback() {
         #[cfg(debug_assertions)]

@@ -51,6 +51,7 @@ struct Call {
 }
 
 enum Reply {
+    Public(u16, String),
     Respond(u16, String),
     Redirect(String),
     SlowRedirect(String),
@@ -103,6 +104,10 @@ fn serve(mut stream: TcpStream, handler: &Handler, calls: &Mutex<Vec<Call>>) -> 
     let call = Call { path, headers };
     calls.lock().unwrap().push(call.clone());
     match handler(&call) {
+        Reply::Public(status, body) => {
+            let date = httpdate::fmt_http_date(std::time::SystemTime::now());
+            let _=write!(stream,"HTTP/1.1 {status} X\r\nDate: {date}\r\nCache-Control: public, max-age=3600\r\nVary: Accept\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",body.len());
+        }
         Reply::Hang => std::thread::sleep(Duration::from_secs(5)),
         Reply::SlowRedirect(location) => {
             std::thread::sleep(Duration::from_millis(200));
@@ -342,6 +347,21 @@ fn s5_invalid_json_does_not_overwrite_the_index() {
     assert!(entry["error"].as_str().unwrap().contains("invalid JSON"));
 }
 
+#[test]
+fn only_public_successful_tag_pages_are_reused() {
+    for status in [200, 404, 429, 500] {
+        let cache = temp();
+        seed_index(&cache, "shadcn", vec![item("shadcn", "dialog")]);
+        let server = mock(move |_| Reply::Public(status, "page".into()));
+        let search = || cli(&["search", "dialog", "--json"], &server, &cache).json();
+        let first = search();
+        let count = || server.calls.lock().unwrap().len();
+        let n = count();
+        assert!(n > 0);
+        assert_eq!(search(), first);
+        assert_eq!(count(), if status == 200 { n } else { n * 2 });
+    }
+}
 #[test]
 fn s8_a_missing_21st_tag_skips_21st_without_failing_the_search() {
     let cache = temp();
@@ -2147,6 +2167,9 @@ fn skill_and_init_cover_acceptance_guidance() {
         "--available-only --limit 20 --json",
         "local-imports-missing` appears only after `show` or `get`",
         "mention the limited coverage only if coverage matters",
+        "positions 6–10",
+        "at most two additional `show <id> --code --json`",
+        "Use `get` only after selection",
         "no free single data table with both filtering and sorting",
         "build on TanStack",
         "write the missing part and tell the client",

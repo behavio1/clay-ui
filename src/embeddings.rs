@@ -2,6 +2,7 @@
 
 use crate::js::{self, Object};
 use crate::net;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use ring::digest::{digest, SHA256};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -117,7 +118,9 @@ fn to_base64(vector: &[f32]) -> String {
 }
 
 fn from_base64(text: &str) -> Option<Vector> {
-    let bytes = js::base64_decode(text);
+    let bytes = STANDARD
+        .decode(text)
+        .unwrap_or_else(|_| js::base64_decode(text));
     if bytes.len() != DIMENSIONS * 4 {
         return None;
     }
@@ -232,8 +235,7 @@ impl VectorStore {
         let file = directory.join("embeddings.json");
         let vectors = std::fs::read(&file)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|value| value.as_object().cloned())
+            .and_then(|bytes| serde_json::from_slice::<Object>(&bytes).ok())
             .unwrap_or_default();
         VectorStore {
             file,
@@ -254,28 +256,44 @@ impl VectorStore {
     ) -> Result<HashMap<String, Vector>, String> {
         let texts: Vec<String> = items.iter().map(embed_text).collect();
         let hashes: Vec<String> = texts.iter().map(|text| hash(text)).collect();
-        let mut seen = std::collections::HashSet::new();
+        let mut decoded = HashMap::new();
         let mut missing = Vec::new();
-        for (digest, text) in hashes.iter().zip(&texts) {
-            if self.cached(digest).is_none() && seen.insert(digest.as_str()) {
-                missing.push((digest.clone(), text.clone()));
-            }
+        for (i, (digest, text)) in hashes.iter().zip(texts).enumerate() {
+            decoded
+                .entry(digest.as_str())
+                .or_insert_with(|| {
+                    let vector = self.cached(digest);
+                    if vector.is_none() {
+                        missing.push((digest, text));
+                    }
+                    (i, vector)
+                })
+                .0 = i;
         }
         for batch in missing.chunks(BATCH_SIZE) {
-            let batch_texts: Vec<String> = batch.iter().map(|(_, text)| text.clone()).collect();
+            let batch_texts: Vec<_> = batch.iter().map(|(_, text)| text.clone()).collect();
             let vectors = embed_batch(&batch_texts, "RETRIEVAL_DOCUMENT", key)?;
-            for ((digest, _), vector) in batch.iter().zip(&vectors) {
+            for ((digest, _), vector) in batch.iter().zip(vectors) {
                 self.vectors
-                    .insert(digest.clone(), Value::String(to_base64(vector)));
+                    .insert((*digest).clone(), Value::String(to_base64(&vector)));
+                decoded.get_mut(digest.as_str()).unwrap().1 = Some(vector);
             }
             self.dirty = true;
         }
+        // Preserve the last row for duplicate IDs, including mixed hits and misses.
         let mut result = HashMap::new();
-        for (item, digest) in items.iter().zip(&hashes) {
-            if let (Some(id), Some(vector)) =
-                (item.get("id").and_then(Value::as_str), self.cached(digest))
-            {
-                result.insert(id.to_string(), vector);
+        for (i, (item, digest)) in items.iter().zip(&hashes).enumerate() {
+            if let (Some(id), Some((last, vector))) = (
+                item.get("id").and_then(Value::as_str),
+                decoded.get_mut(digest.as_str()),
+            ) {
+                if let Some(v) = if i == *last {
+                    vector.take()
+                } else {
+                    vector.clone()
+                } {
+                    result.insert(id.to_owned(), v);
+                }
             }
         }
         Ok(result)
@@ -305,4 +323,39 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f64 {
         .zip(b)
         .map(|(x, y)| f64::from(*x) * f64::from(*y))
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn vector_validation_and_duplicate_ids() {
+        let v = vec![1.0; DIMENSIONS];
+        let encoded = to_base64(&v);
+        assert_eq!(from_base64(&format!(" {encoded}\n")), Some(v.clone()));
+        for invalid in [
+            String::from("bad"),
+            to_base64(&[1.0]),
+            to_base64(&vec![0.0; DIMENSIONS]),
+            to_base64(&vec![f32::NAN; DIMENSIONS]),
+        ] {
+            assert!(from_base64(&invalid).is_none());
+        }
+        let mut store = VectorStore {
+            file: Default::default(),
+            vectors: Object::new(),
+            dirty: false,
+        };
+        let other = vec![-1.0; DIMENSIONS];
+        store.vectors.insert(hash("first"), Value::String(encoded));
+        store
+            .vectors
+            .insert(hash("last"), Value::String(to_base64(&other)));
+        let items = [("a", "first"), ("b", "first"), ("a", "last")]
+            .map(|(id, title)| json!({"id":id,"title":title}).as_object().unwrap().clone());
+        let result = store.ensure(&items, "unused").unwrap();
+        assert_eq!(result["a"], other);
+        assert_eq!(result["b"], v);
+        assert!(!store.dirty);
+    }
 }

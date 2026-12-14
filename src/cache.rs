@@ -1,4 +1,4 @@
-//! Retained data only: never search results, credentials or executable instructions.
+//! Retained data only: public tag pages but never ranked results, credentials or executable instructions.
 use crate::{cli::scrub, js::Object, net};
 use ring::digest::{digest, SHA256};
 use serde_json::{json, Value};
@@ -298,6 +298,7 @@ pub struct Store {
     time: u64,
     limit: usize,
     inclusive: bool,
+    read_limit: u64,
 }
 impl Store {
     pub fn open(root: &Path, bucket: &str, limit: usize) -> Option<Self> {
@@ -307,6 +308,7 @@ impl Store {
             time: now(),
             limit,
             inclusive: bucket == "components",
+            read_limit: 32 * 1024 * 1024,
         };
         store.prune();
         Some(store)
@@ -317,6 +319,7 @@ impl Store {
             time,
             limit,
             inclusive: bucket == "components",
+            read_limit: 32 * 1024 * 1024,
         };
         store.prune();
         Some(store)
@@ -330,10 +333,10 @@ impl Store {
             let mut text = String::new();
             self.directory
                 .file(&name, false)?
-                .take(32 * 1024 * 1024)
+                .take(self.read_limit + 1)
                 .read_to_string(&mut text)
                 .ok()?;
-            if scrub(&text) != text {
+            if text.len() as u64 > self.read_limit || scrub(&text) != text {
                 return None;
             }
             let v: Value = serde_json::from_str(&text).ok()?;
@@ -361,6 +364,11 @@ impl Store {
         value
     }
     pub fn put(&self, key: &str, data: Value) {
+        self.write_entry(key, data);
+        self.prune();
+    }
+
+    fn write_entry(&self, key: &str, data: Value) {
         if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
             return;
         }
@@ -374,7 +382,6 @@ impl Store {
                 .directory
                 .write(&format!("{key}.json"), text.as_bytes());
         }
-        self.prune();
     }
     fn prune(&self) {
         let mut entries: Vec<_> = self
@@ -391,6 +398,52 @@ impl Store {
         {
             self.directory.remove(name);
         }
+    }
+}
+
+const TAG_BYTES: usize = 32 * 1024;
+
+impl Store {
+    // Open once per batch, never across HTTP. A read only touches requested keys.
+    fn tags(root: &Path) -> Option<Self> {
+        Some(Self {
+            directory: Directory::open(root, "tags-v1")?,
+            time: now(),
+            limit: 64,
+            inclusive: false,
+            read_limit: 200 * 1024,
+        })
+    }
+    fn tag(&self, key: &str) -> Option<String> {
+        let (data, age) = self.get(key)?;
+        let text = data["text"].as_str()?;
+        (age < 3600 && self.time < data["expires"].as_u64()? && text.len() <= TAG_BYTES)
+            .then(|| text.to_owned())
+    }
+}
+
+pub(crate) fn tag_pages(root: &Path, keys: &[String]) -> Vec<Option<String>> {
+    let store = Store::tags(root);
+    keys.iter().map(|key| store.as_ref()?.tag(key)).collect()
+}
+
+pub(crate) fn save_tag_pages<'a>(
+    root: &Path,
+    pages: impl Iterator<Item = (&'a str, &'a str, u64)>,
+) {
+    let mut pages = pages
+        .filter(|(_, text, _)| text.len() <= TAG_BYTES)
+        .peekable();
+    if pages.peek().is_none() {
+        return;
+    }
+    if let Some(store) = Store::tags(root) {
+        for (key, text, expires) in pages {
+            if expires > store.time {
+                store.write_entry(key, json!({"text":text,"expires":expires}));
+            }
+        }
+        store.prune();
     }
 }
 
@@ -519,6 +572,30 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+    #[test]
+    fn tags_expire_without_scanning_unrelated_files() {
+        let t = Temp::new();
+        let k = hash(b"tag");
+        let mut store = Store::tags(&t.0).unwrap();
+        let start = store.time;
+        store.write_entry(&k, json!({"text":"page","expires":start+3600}));
+        let unrelated = t.0.join("tags-v1").join(format!("{}.json", hash(b"other")));
+        fs::write(&unrelated, b"bad").unwrap();
+        for age in [0, 1, 3599, 3600] {
+            store.time = start + age;
+            assert_eq!(store.tag(&k).is_some(), age < 3600);
+        }
+        assert!(unrelated.exists());
+        drop(store);
+        let keys: Vec<_> = (0..70).map(|i| hash(&[i])).collect();
+        save_tag_pages(&t.0, keys.iter().map(|k| (k.as_str(), "body", start + 100)));
+        assert_eq!(tag_pages(&t.0, &keys).iter().flatten().count(), 64);
+        save_tag_pages(
+            &t.0,
+            std::iter::once((k.as_str(), "x".repeat(TAG_BYTES + 1).as_str(), start + 100)),
+        );
+        assert!(tag_pages(&t.0, &[k])[0].is_none());
     }
     fn item() -> Object {
         json!({"id":"test/button","version":"1"})
